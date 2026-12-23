@@ -1,0 +1,713 @@
+/**
+ * FDI Amiral Ronarc'h (D660) : modèle 3D procédural pour three.js
+ *
+ * Maquette visuelle approchée, faite d'après des photos (ce n'est pas un plan).
+ * Longueur 122 m, largeur 17,7 m. Aucun fichier externe, aucune texture.
+ *
+ *   import * as THREE from 'three';
+ *   import { creerFDIRonarch } from './fdi-amiral-ronarch.js';
+ *
+ *   const fdi = creerFDIRonarch();   // { echelle: 0.1, carene: false }
+ *   scene.add(fdi);
+ *
+ *   // Pièces mobiles (radians) : rotation.y = gisement, rotation.x = site (négatif = vers le haut)
+ *   const p = fdi.userData.pieces;
+ *   p.canon.rotation.y = 0.5;      p.canonTube.rotation.x = -0.3;
+ *   p.stir.rotation.y = 0.5;       p.stirAntenne.rotation.x = -0.3;
+ *   p.radarNavigation.rotation.y += delta * 2.5;          // dans la boucle de rendu
+ *   // aussi : narwhalBabord(Tube), narwhalTribord(Tube), paseoBabord, paseoTribord
+ *
+ * Équipements : Leonardo 76/62 SR, Thales Sea Fire (4 faces) et STIR 1.2 EO Mk2,
+ * Sylver A50 (16 cellules), 8 Exocet MM40, 2 Narwhal 20 mm, 2 PASEO XLR, RHIB.
+ * Lance-leurres : emplacement supposé.
+ *
+ * Repère : 1 unité = 1 m, +Y en haut, +Z vers la proue, +X à bâbord,
+ * origine à la flottaison, au milieu du navire.
+ */
+import * as THREE from 'three';
+
+const MILIEU = 61;                               // s = distance depuis la poupe
+const P = (x, h, s) => [x, h, s - MILIEU];       // repère navire -> repère three.js
+
+/* ---------- Forme de coque ---------- */
+function table(points, v) {                      // interpolation linéaire par morceaux
+  if (v <= points[0][0]) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    const [a, fa] = points[i - 1], [b, fb] = points[i];
+    if (v <= b) return fa + (fb - fa) * (v - a) / (b - a);
+  }
+  return points[points.length - 1][1];
+}
+// demi-largeur au bouchain, demi-largeur à la flottaison, hauteur du bouchain
+const B_MAX = [[0, 7.4], [10, 8.1], [30, 8.7], [55, 8.85], [80, 8.5], [95, 7.4], [105, 5.9], [112, 4.2], [117, 2.4], [122, 0]];
+const B_EAU = [[0, 6.6], [20, 7.6], [50, 8.0], [70, 7.6], [90, 5.6], [105, 3.0], [115, 1.2], [122, 0]];
+const H_BOU = [[0, 3.0], [46, 3.5], [90, 4.6], [105, 5.5], [115, 4.2], [122, 2.0]];
+const TIRANT = [[0, 0.15], [10, 0.55], [25, 1], [122, 1]];
+// étrave inversée : abscisse de la pointe selon la hauteur
+const ETRAVE = [[-5, 112], [-3.8, 116], [-1.5, 120], [0, 121.3], [1.5, 122], [4, 121.4], [6.3, 120.2], [10, 118.3], [11, 118]];
+
+const abscisse = (s, h) => (s <= 100 ? s : 100 + (s - 100) * (table(ETRAVE, h) - 100) / 22);
+
+// couples : [s, hauteur du pont]
+const COUPLES = [
+  [0, 5.6], [5, 5.6], [10, 5.6], [16, 5.6], [23, 5.6], [23, 13.6], [30, 13.6], [38, 13.6],
+  [46, 13.6], [51, 13.6], [56.5, 13.6], [64, 13.6], [72, 13.6], [82, 13.6], [87, 12.5],
+  [92, 11.4], [97, 10.2], [101, 10.2], [105, 10.2], [110, 10.2], [113, 10.7], [116, 10.7],
+  [119, 10.7], [122, 10.7],
+];
+
+// profil d'un couple : liste de [demi-largeur, hauteur] de la quille au pont
+function profil([s, pont]) {
+  const t = table(TIRANT, s), bm = table(B_MAX, s), be = table(B_EAU, s), hb = table(H_BOU, s);
+  const haut = (h) => Math.max(0, bm - 0.15 * (h - hb));   // murailles rentrantes
+  const pts = [
+    [be * 0.12, -5 * t], [be * 0.68, -3.8 * t], [be * 0.95, -1.5 * t], [be, 0],
+    [be + (bm - be) * 0.6 / hb, 0.6], [bm, hb],
+  ];
+  for (const h of [6.3, 10, 11.8, 13.6]) {
+    const c = Math.min(h, pont);
+    pts.push([haut(c), c]);
+  }
+  return pts;
+}
+const PROFILS = COUPLES.map(profil);
+
+// demi-largeur de la muraille (au-dessus du bouchain) en un point quelconque
+function muraille(s, h) {
+  let i = 0;
+  while (i < COUPLES.length - 2 && !(s <= COUPLES[i + 1][0] && COUPLES[i + 1][0] > COUPLES[i][0])) i++;
+  const l = (k) => table(PROFILS[k].slice(3).map(([b, y]) => [y, b]), h);
+  const u = (s - COUPLES[i][0]) / (COUPLES[i + 1][0] - COUPLES[i][0]);
+  return l(i) + (l(i + 1) - l(i)) * u;
+}
+
+/* ---------- Petit assembleur : une seule Mesh par matériau ---------- */
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+const _u = new THREE.Vector3(), _v = new THREE.Vector3(), _n = new THREE.Vector3();
+
+class Assemblage {
+  constructor() { this.lots = new Map(); }
+
+  lot(mat) {
+    if (!this.lots.has(mat)) this.lots.set(mat, { pos: [], nor: [] });
+    return this.lots.get(mat);
+  }
+
+  // triangle dont la face visible regarde vers "dehors"
+  tri(mat, a, b, c, dehors) {
+    _a.fromArray(a); _b.fromArray(b); _c.fromArray(c);
+    _n.crossVectors(_u.subVectors(_b, _a), _v.subVectors(_c, _a));
+    if (_n.lengthSq() < 1e-8) return;
+    _n.normalize();
+    let p = [a, b, c];
+    if (_n.x * dehors[0] + _n.y * dehors[1] + _n.z * dehors[2] < 0) { p = [a, c, b]; _n.negate(); }
+    const l = this.lot(mat);
+    for (const q of p) { l.pos.push(...q); l.nor.push(_n.x, _n.y, _n.z); }
+  }
+
+  quad(mat, a, b, c, d, dehors) {
+    this.tri(mat, a, b, c, dehors);
+    this.tri(mat, a, c, d, dehors);
+  }
+
+  // solide convexe entre deux contours de même nombre de points
+  solide(mat, bas, haut, matDessus = mat) {
+    const tous = [...bas, ...haut];
+    const g = [0, 1, 2].map((k) => tous.reduce((t, p) => t + p[k], 0) / tous.length);
+    const vers = (...pts) => [0, 1, 2].map((k) => pts.reduce((t, p) => t + p[k], 0) / pts.length - g[k]);
+    const n = bas.length;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      this.quad(mat, bas[i], bas[j], haut[j], haut[i], vers(bas[i], bas[j], haut[j], haut[i]));
+    }
+    for (let i = 1; i < n - 1; i++) {
+      this.tri(mat, bas[0], bas[i], bas[i + 1], vers(...bas));
+      this.tri(matDessus, haut[0], haut[i], haut[i + 1], vers(...haut));
+    }
+  }
+
+  geo(mat, geometrie, position, rotation = [0, 0, 0]) {
+    const g = geometrie.index ? geometrie.toNonIndexed() : geometrie;
+    const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...rotation)).setPosition(...position);
+    g.applyMatrix4(m);
+    const l = this.lot(mat);
+    for (const v of g.attributes.position.array) l.pos.push(v);
+    for (const v of g.attributes.normal.array) l.nor.push(v);
+    g.dispose();
+    if (g !== geometrie) geometrie.dispose();
+  }
+
+  boite(mat, [lx, ly, lz], pos, rot) { this.geo(mat, new THREE.BoxGeometry(lx, ly, lz), pos, rot); }
+  cyl(mat, rHaut, rBas, long, pos, rot, seg = 10) {
+    this.geo(mat, new THREE.CylinderGeometry(rHaut, rBas, long, seg), pos, rot);
+  }
+  sphere(mat, r, pos) { this.geo(mat, new THREE.SphereGeometry(r, 20, 14), pos); }
+
+  construire(nom) {
+    const groupe = new THREE.Group();
+    groupe.name = nom;
+    for (const [mat, l] of this.lots) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(l.pos, 3));
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(l.nor, 3));
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.name = `${nom}:${mat.name}`;
+      mesh.castShadow = mesh.receiveShadow = true;
+      groupe.add(mesh);
+    }
+    return groupe;
+  }
+}
+
+function materiaux() {
+  const m = (name, color, roughness = 0.75, metalness = 0.15, side = THREE.FrontSide) =>
+    new THREE.MeshStandardMaterial({ name, color, roughness, metalness, side });
+  return {
+    gris: m('gris', 0x9aa2aa), clair: m('grisClair', 0xaeb5bc), pont: m('pont', 0x575e66, 0.95, 0.05),
+    noir: m('noir', 0x141619, 0.9), sombre: m('ouvertures', 0x22262b, 0.9), verre: m('vitres', 0x0d1620, 0.15, 0.6),
+    carene: m('carene', 0x5b2b25, 0.85), radome: m('radome', 0xc6cbd0, 0.5), blanc: m('marquage', 0xe6e8ea, 0.8),
+    bleu: m('bleu', 0x1f3a93, 0.8, 0, THREE.DoubleSide), pavBlanc: m('blanc', 0xf2f2f2, 0.8, 0, THREE.DoubleSide),
+    rouge: m('rouge', 0xd32b2b, 0.8, 0, THREE.DoubleSide),
+  };
+}
+
+/* ---------- Coque ---------- */
+const BAIE = { s0: 46, s1: 56.5, h0: 6.3, h1: 11.8, fond: 4.2 };   // niches des embarcations
+
+function coque(A, M, avecCarene) {
+  const point = (i, j, cote) => {
+    const [b, h] = PROFILS[i][j];
+    return P(cote * b, h, abscisse(COUPLES[i][0], h));
+  };
+  const nNiv = PROFILS[0].length;
+  const premier = avecCarene ? 0 : 3;
+  const matiere = (j) => (j < 3 ? M.carene : j === 3 ? M.noir : M.gris);
+
+  for (let i = 0; i < COUPLES.length - 1; i++) {
+    const [s0, p0] = COUPLES[i], [s1, p1] = COUPLES[i + 1];
+    if (s1 === s0) continue;
+    for (const c of [1, -1]) {
+      for (let j = premier; j < nNiv - 1; j++) {
+        const h = PROFILS[i][j][1];
+        if (s0 >= BAIE.s0 && s1 <= BAIE.s1 && h >= BAIE.h0 && h < BAIE.h1) continue;
+        A.quad(matiere(j), point(i, j, c), point(i + 1, j, c), point(i + 1, j + 1, c), point(i, j + 1, c),
+          [c, j < 3 ? -0.5 : 0, 0]);
+      }
+    }
+    const haut = nNiv - 1;
+    const teinte = p0 < 6 || s0 >= 82 ? M.pont : M.gris;
+    A.quad(teinte, point(i, haut, 1), point(i + 1, haut, 1), point(i + 1, haut, -1), point(i, haut, -1), [0, 1, 0]);
+    A.quad(matiere(premier), point(i, premier, 1), point(i + 1, premier, 1),
+      point(i + 1, premier, -1), point(i, premier, -1), [0, -1, 0]);
+  }
+
+  // tableau arrière et façade du hangar
+  const marche = COUPLES.findIndex(([s, p]) => s === 23 && p > 6);
+  for (const i of [0, marche]) {
+    for (let j = i === 0 ? premier : 5; j < nNiv - 1; j++) {
+      if (i !== 0 && PROFILS[i][j][1] < 5.6) {
+        const b = (h) => muraille(23.01, h);
+        A.quad(M.gris, P(b(5.6), 5.6, 23), P(b(6.3), 6.3, 23), P(-b(6.3), 6.3, 23), P(-b(5.6), 5.6, 23), [0, 0, -1]);
+        continue;
+      }
+      A.quad(matiere(j), point(i, j, 1), point(i, j + 1, 1), point(i, j + 1, -1), point(i, j, -1), [0, 0, -1]);
+    }
+  }
+
+  // niches latérales et embarcations
+  for (const c of [1, -1]) {
+    const { s0, s1, h0, h1, fond } = BAIE;
+    const ext = (s, h) => P(c * muraille(s, h), h, s);
+    const int = (s, h) => P(c * fond, h, s);
+    A.quad(M.sombre, int(s0, h0), int(s1, h0), int(s1, h1), int(s0, h1), [c, 0, 0]);
+    for (const [a, b] of [[s0, 51], [51, s1]]) {
+      A.quad(M.pont, int(a, h0), int(b, h0), ext(b, h0), ext(a, h0), [0, 1, 0]);
+      A.quad(M.sombre, int(a, h1), int(b, h1), ext(b, h1), ext(a, h1), [0, -1, 0]);
+    }
+    for (const [s, dz] of [[s0, 1], [s1, -1]]) {
+      for (const [a, b] of [[h0, 10], [10, h1]]) A.quad(M.sombre, int(s, a), ext(s, a), ext(s, b), int(s, b), [0, 0, dz]);
+    }
+  }
+
+  // détails plaqués sur les murailles
+  const plaque = (mat, c, s0, s1, h0, h1) => {
+    const q = (s, h) => P(c * (muraille(s, h) + 0.09), h, abscisse(s, h));
+    A.quad(mat, q(s0, h0), q(s1, h0), q(s1, h1), q(s0, h1), [c, 0, 0]);
+  };
+  for (const c of [1, -1]) {
+    plaque(M.sombre, c, 109.5, 112.3, 0.8, 3.2);       // puits d'ancre
+    plaque(M.sombre, c, 62, 63.3, 10.4, 10.9);
+    plaque(M.sombre, c, 62, 63.3, 11.15, 11.65);
+    plaque(M.sombre, c, 101, 118.5, 9.95, 10.2);       // liston de plage avant
+    plaque(M.clair, c, 57.5, 97, 9.9, 10.02);
+    // hublot et repère de propulseur d'étrave
+    const hx = (s, h) => c * (muraille(s, h) + 0.12);
+    A.geo(M.clair, new THREE.TorusGeometry(0.34, 0.07, 6, 20), P(hx(106, 7.2), 7.2, abscisse(106, 7.2)), [0, c * (Math.PI / 2 - 0.2), 0]);
+    plaque(M.sombre, c, 108, 108.7, 7.4, 8.1);
+    for (const s of [30, 36, 68, 96]) plaque(M.sombre, c, s, s + 0.5, 7.6, 8.1);
+  }
+  // portes des sonars remorqués (tableau arrière)
+  for (const c of [1, -1]) {
+    A.quad(M.sombre, P(c * 1, 1.2, -0.06), P(c * 4.2, 1.2, -0.06), P(c * 4.2, 3.6, -0.06), P(c * 1, 3.6, -0.06), [0, 0, -1]);
+  }
+  // porte du hangar
+  A.quad(M.pont, P(-4.5, 5.7, 22.94), P(4.5, 5.7, 22.94), P(4.5, 11.6, 22.94), P(-4.5, 11.6, 22.94), [0, 0, -1]);
+  for (let h = 6.3; h < 11.5; h += 0.65) A.boite(M.sombre, [9, 0.07, 0.04], P(0, h, 22.9));
+}
+
+/* ---------- Superstructures ---------- */
+const contour = (h, pts) => pts.map(([x, s]) => P(x, h, s));
+const rect = (h, demi, s0, s1) => contour(h, [[demi, s0], [demi, s1], [-demi, s1], [-demi, s0]]);
+
+function passerelle(A, M) {
+  const bas = [[6.9, 72], [6.9, 86], [4.2, 93.5], [2, 95.5], [-2, 95.5], [-4.2, 93.5], [-6.9, 86], [-6.9, 72]];
+  const haut = [[5.6, 72.5], [5.6, 86], [3.6, 91], [1.8, 92.5], [-1.8, 92.5], [-3.6, 91], [-5.6, 86], [-5.6, 72.5]];
+  const H0 = 10, H1 = 16.8;
+  A.solide(M.gris, contour(H0, bas), contour(H1, haut), M.pont);
+  // casquette de toit débordante
+  const levre = haut.map(([x, s]) => [x * 1.05, s > 86 ? s + 0.35 : s]);
+  A.solide(M.gris, contour(16.6, levre), contour(16.95, levre), M.pont);
+
+  // vitrage : cadre clair puis vitre
+  const coin = (i, h) => {
+    const t = (h - H0) / (H1 - H0);
+    return [bas[i][0] + (haut[i][0] - bas[i][0]) * t, h, bas[i][1] + (haut[i][1] - bas[i][1]) * t];
+  };
+  for (let i = 0; i < 7; i++) {
+    const bandes = [[M.clair, 14.78, 16.32, 0.06, 0.05], [M.verre, 14.9, 16.2, 0.1, 0.12]];
+    const a0 = coin(i, 15.5), b0 = coin(i + 1, 15.5);
+    const dx = b0[0] - a0[0], ds = b0[2] - a0[2], long = Math.hypot(dx, ds);
+    let nx = -ds / long, ns = dx / long;
+    if (nx * (a0[0] + b0[0]) + ns * (a0[2] + b0[2] - 164) < 0) { nx = -nx; ns = -ns; }
+    const debut = i === 0 ? 0.5 : 0, fin = i === 6 ? 0.5 : 1;
+    const n = Math.max(1, Math.round(long * (fin - debut) / 1.45));
+    for (const [mat, h0, h1, dec, marge] of bandes) {
+      const a = coin(i, h0), b = coin(i + 1, h0), c = coin(i + 1, h1), d = coin(i, h1);
+      const lerp = (p, q, u) => P(p[0] + (q[0] - p[0]) * u + nx * dec, p[1], p[2] + (q[2] - p[2]) * u + ns * dec);
+      for (let k = 0; k < n; k++) {
+        const u0 = debut + (fin - debut) * (k + marge) / n, u1 = debut + (fin - debut) * (k + 1 - marge) / n;
+        A.quad(mat, lerp(a, b, u0), lerp(a, b, u1), lerp(d, c, u1), lerp(d, c, u0), [nx, 0, ns]);
+      }
+    }
+  }
+  // ailerons de passerelle, radeaux de survie
+  for (const c of [1, -1]) {
+    A.solide(M.gris,
+      contour(12, [[c * 6.4, 70], [c * 7.5, 73], [c * 7.3, 84], [c * 6.4, 86]]),
+      contour(13.9, [[c * 6.4, 67], [c * 8.3, 70], [c * 7.8, 83], [c * 6.4, 85]]), M.pont);
+    for (const s of [77, 79, 81]) {
+      A.cyl(M.radome, 0.38, 0.38, 1.25, P(c * 6.85, 14.45, s), [Math.PI / 2, 0, 0], 10);
+      A.boite(M.sombre, [0.8, 0.2, 0.15], P(c * 6.85, 14.1, s));
+    }
+    // projecteurs et caméras sous le vitrage
+    for (const [x, s] of [[5.4, 89], [3.2, 93.6]]) {
+      A.boite(M.clair, [0.55, 0.5, 0.6], P(c * x, 13.3, s));
+      A.cyl(M.verre, 0.17, 0.17, 0.1, P(c * x, 13.3, s + 0.33), [Math.PI / 2, 0, 0], 10);
+    }
+  }
+  // plateforme du Narwhal avant (bâbord)
+  A.solide(M.gris, contour(11.9, [[3.8, 90], [5.2, 90.4], [4.6, 91.8], [3.6, 92]]),
+    contour(13, [[3.8, 89], [6.1, 89.8], [5.6, 92.2], [3.6, 92.8]]), M.pont);
+}
+
+/* ---------- Mât intégré (PSIM) ---------- */
+function matIntegre(A, M) {
+  const S = 75.5;
+  const oct = (h, as, ax, k) => contour(h, [[k, S + as], [ax, S + k], [ax, S - k], [k, S - as],
+    [-k, S - as], [-ax, S - k], [-ax, S + k], [-k, S + as]]);
+  const r0 = oct(13.4, 8, 6, 2.2), r1 = oct(21, 5.6, 5, 1.5), r2 = oct(28.8, 3.3, 3.3, 0.9), r3 = oct(30.8, 2.9, 2.9, 0.9);
+  A.solide(M.gris, r0, r1);
+  A.solide(M.clair, r1, r2);
+  A.solide(M.gris, r2, r3, M.pont);
+  A.solide(M.clair, oct(30.75, 3.05, 3.05, 0.95), oct(30.95, 3.05, 3.05, 0.95));
+
+  for (const i of [0, 2, 4, 6]) {
+    const q = [r1[i], r1[i + 1], r2[i + 1], r2[i]].map((p) => new THREE.Vector3(...p));
+    const n = new THREE.Vector3().crossVectors(q[1].clone().sub(q[0]), q[3].clone().sub(q[0])).normalize();
+    const cx = (q[0].x + q[1].x) / 2, cz = (q[0].z + q[1].z) / 2 - (S - MILIEU);
+    if (n.x * cx + n.z * cz < 0) n.negate();
+    const pt = (u, v, dec) => q[0].clone().lerp(q[1], u).lerp(q[3].clone().lerp(q[2], u), v).addScaledVector(n, dec).toArray();
+    const forme = (mat, pts, dec) => {
+      for (let k = 1; k < pts.length - 1; k++) {
+        A.tri(mat, pt(...pts[0], dec), pt(...pts[k], dec), pt(...pts[k + 1], dec), n.toArray());
+      }
+    };
+    // antenne plane Sea Fire : cadre, joint, face à angles inférieurs coupés
+    forme(M.clair, [[0.1, 0.74], [0.9, 0.74], [0.9, 0.3], [0.74, 0.22], [0.26, 0.22], [0.1, 0.3]], 0.08);
+    forme(M.sombre, [[0.14, 0.72], [0.86, 0.72], [0.86, 0.32], [0.72, 0.245], [0.28, 0.245], [0.14, 0.32]], 0.11);
+    forme(M.gris, [[0.17, 0.7], [0.83, 0.7], [0.83, 0.34], [0.7, 0.27], [0.3, 0.27], [0.17, 0.34]], 0.14);
+    // antennes de guerre électronique en caisson au-dessus
+    const lacet = Math.atan2(n.x, n.z);
+    A.boite(M.gris, [2, 0.9, 1.1], pt(0.5, 0.87, 0.4), [0, lacet, 0]);
+    A.boite(M.sombre, [1.6, 0.62, 0.12], pt(0.5, 0.87, 0.98), [0, lacet, 0]);
+    for (let k = -3; k <= 3; k++) {
+      const p = pt(0.5, 0.87, 1.06);
+      A.boite(M.clair, [0.05, 0.45, 0.05], [p[0] + Math.cos(lacet) * k * 0.2, p[1], p[2] - Math.sin(lacet) * k * 0.2], [0, lacet, 0]);
+    }
+    A.boite(M.gris, [0.4, 0.4, 0.08], pt(0.3, 0.97, 0.05), [0, lacet, 0]);
+  }
+  // consoles latérales des optroniques PASEO XLR
+  for (const c of [1, -1]) {
+    A.boite(M.gris, [2.2, 0.22, 0.9], P(c * 4.3, 26.35, S));
+    A.boite(M.gris, [1.2, 0.5, 0.2], P(c * 3.9, 26, S), [0, 0, c * 0.4]);
+  }
+  // antennes de coin
+  for (const [x, ds] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+    A.cyl(M.gris, 0.07, 0.07, 0.8, P(x * 2.2, 31.3, S + ds * 2.2), undefined, 6);
+    A.boite(M.sombre, [0.3, 0.35, 0.3], P(x * 2.2, 31.8, S + ds * 2.2));
+  }
+  A.cyl(M.clair, 0.75, 2.55, 4, P(0, 32.8, S), undefined, 24);
+
+  // mât perche
+  A.cyl(M.gris, 0.45, 0.65, 8.2, P(0, 38.9, S));
+  A.cyl(M.gris, 0.28, 0.45, 7, P(0, 46.5, S));
+  A.cyl(M.gris, 0.08, 0.22, 7, P(0, 53.5, S));
+  for (const [h, r] of [[37.9, 0.85], [40.4, 0.8], [44.6, 1.35], [47.1, 0.8], [52.2, 0.5]]) {
+    A.cyl(M.sombre, r, r * 0.8, 0.26, P(0, h, S), undefined, 16);
+    A.cyl(M.gris, r * 0.55, r * 0.55, 0.75, P(0, h + 0.5, S), undefined, 10);
+    for (let k = 0; k < 4; k++) {
+      const a = k * Math.PI / 2 + Math.PI / 4;
+      A.cyl(M.clair, 0.09, 0.09, 0.6, P(Math.cos(a) * r, h + 0.42, S + Math.sin(a) * r), undefined, 6);
+    }
+  }
+  for (const [h, l] of [[35.4, 7], [42.9, 4.6], [50, 3], [54.3, 2]]) {
+    A.boite(M.gris, [l, 0.18, 0.3], P(0, h, S));
+    A.boite(M.gris, [0.14, 0.14, l * 0.45], P(0, h - 0.2, S));
+    for (const c of [1, -1]) {
+      A.cyl(M.sombre, 0.13, 0.13, 0.8, P(c * l / 2, h + 0.45, S), undefined, 8);
+      A.cyl(M.clair, 0.05, 0.05, 0.9, P(c * l * 0.28, h - 0.5, S), undefined, 6);
+    }
+  }
+  A.sphere(M.radome, 0.42, P(0, 55.6, S));
+  A.cyl(M.sombre, 0.03, 0.03, 1.6, P(0, 57.6, S), undefined, 5);
+  // support du radar de navigation
+  A.boite(M.gris, [0.35, 0.3, 2.4], P(0, 35.3, S + 1.4));
+
+  // socle furtif de la conduite de tir STIR, devant le mât
+  A.solide(M.gris, contour(16.8, [[2.4, 79], [2, 84.3], [-2, 84.3], [-2.4, 79]]),
+    contour(20.8, [[1.5, 79.5], [1.2, 83.6], [-1.2, 83.6], [-1.5, 79.5]]), M.pont);
+  A.cyl(M.gris, 0.55, 0.65, 0.45, P(0, 21, 82.4), undefined, 16);
+
+  // grand radôme avant
+  A.cyl(M.gris, 1.05, 1.45, 1.1, P(0, 17.4, 86.8), undefined, 16);
+  A.cyl(M.clair, 1.3, 1.3, 0.14, P(0, 18, 86.8), undefined, 24);
+  A.sphere(M.radome, 1.85, P(0, 19.5, 86.8));
+}
+
+/* ---------- Superstructure arrière ---------- */
+function radomeSatcom(A, M, x, pied, s, r) {
+  A.cyl(M.gris, r * 0.55, r * 0.7, 0.6, P(x, pied + 0.3, s), undefined, 16);
+  A.cyl(M.clair, r * 1.05, r * 1.05, 0.12, P(x, pied + 0.65, s), undefined, 24);
+  A.cyl(M.radome, r, r, r, P(x, pied + 0.7 + r / 2, s), undefined, 24);
+  A.geo(M.radome, new THREE.SphereGeometry(r, 24, 8, 0, Math.PI * 2, 0, Math.PI / 2), P(x, pied + 0.7 + r, s));
+}
+
+function exocet(A, M) {
+  const incl = 0.26, long = 5.9;
+  for (const c of [1, -1]) {
+    const s = c > 0 ? 64.95 : 66.95;
+    const rot = [0, 0, -c * (Math.PI / 2 - incl)];
+    const dir = [c * Math.cos(incl), Math.sin(incl)];
+    for (const ds of [-0.46, 0.46]) {
+      for (const dh of [0, 0.92]) {
+        const a = (d) => P(dir[0] * d, 14.6 + dh + dir[1] * d, s + ds);
+        A.cyl(M.clair, 0.41, 0.41, long, a(0), rot, 8);
+        for (const d of [-2.8, -1.4, 0, 1.4, 2.8]) A.cyl(M.gris, 0.46, 0.46, 0.14, a(d), rot, 8);
+        for (const d of [-1, 1]) A.cyl(M.sombre, 0.3, 0.3, 0.08, a(d * (long / 2 + 0.03)), rot, 8);
+      }
+    }
+    for (const x of [-1.8, 0.2, 1.8]) {
+      A.boite(M.sombre, [0.22, 1.2 + (c * x) * 0.27, 1.9], P(x, 13.9 + (c * x) * 0.13, s));
+    }
+    // pavois latéral qui masque en partie les lanceurs
+    for (const e of [1, -1]) {
+      A.solide(M.gris,
+        [61, 68.5].flatMap((z, k) => (k ? [P(e * muraille(z, 13.6), 13.6, z), P(e * (muraille(z, 13.6) - 0.18), 13.6, z)]
+          : [P(e * (muraille(z, 13.6) - 0.18), 13.6, z), P(e * muraille(z, 13.6), 13.6, z)])),
+        [61.6, 68].flatMap((z, k) => (k ? [P(e * (muraille(z, 13.6) - 0.2), 15.15, z), P(e * (muraille(z, 13.6) - 0.38), 15.15, z)]
+          : [P(e * (muraille(z, 13.6) - 0.38), 15.15, z), P(e * (muraille(z, 13.6) - 0.2), 15.15, z)])));
+    }
+  }
+}
+
+function arriere(A, M) {
+  A.solide(M.gris, rect(13.6, 5.5, 25, 48), rect(15.6, 4.8, 26, 47), M.pont);
+  // cheminée
+  A.solide(M.gris, rect(13.6, 4.6, 49.5, 64), rect(17.2, 3.9, 50.5, 62.5), M.pont);
+  A.solide(M.noir, rect(17.2, 3.9, 50.5, 62.5), rect(20, 3.4, 50, 61));
+  A.solide(M.noir, rect(18.6, 2.2, 47.8, 50.4), rect(19.9, 2.2, 47.3, 50.4));
+  for (const c of [1, -1]) {
+    for (let k = 0; k < 6; k++) A.boite(M.sombre, [0.12, 0.14, 6], P(c * (4.5 - k * 0.07), 14.6 + k * 0.32, 55.5), [0, 0, c * 0.19]);
+    A.boite(M.sombre, [0.1, 1, 2.2], P(c * 5.25, 14.5, 44), [0, 0, c * 0.34]);
+  }
+  for (const s of [53, 56, 59]) {
+    for (const c of [1, -1]) {
+      A.cyl(M.sombre, 0.75, 0.75, 0.45, P(c * 1.5, 20.2, s), undefined, 14);
+      A.cyl(M.noir, 0.55, 0.55, 0.5, P(c * 1.5, 20.25, s), undefined, 14);
+    }
+  }
+
+  for (const c of [1, -1]) {
+    radomeSatcom(A, M, c * 3, 15.6, 40, 1.45);
+    radomeSatcom(A, M, c * 2.6, 15.6, 45.5, 0.75);
+    A.boite(M.gris, [1.4, 1.1, 2.4], P(c * 3.4, 16.15, 30.5));
+    A.cyl(M.sombre, 0.04, 0.1, 8, P(c * 4.4, 19.4, 28.5), [0, 0, -c * 0.06], 5);
+    A.cyl(M.sombre, 0.03, 0.08, 6, P(c * 3.2, 20.5, 50.5), undefined, 5);
+    // lance-leurres (emplacement supposé)
+    A.cyl(M.gris, 0.55, 0.7, 0.6, P(c * 3.9, 15.9, 35), undefined, 12);
+    A.boite(M.clair, [1.3, 0.9, 1.1], P(c * 4, 16.6, 35), [0, 0, -c * 0.7]);
+    for (let i = 0; i < 4; i++) {
+      for (let k = 0; k < 2; k++) {
+        const u = -0.45 + i * 0.3, w = -0.25 + k * 0.5;
+        const px = c * 4 + c * 0.644 * 0.47 + c * 0.765 * u, ph = 16.6 + 0.765 * 0.47 - 0.644 * u;
+        A.cyl(M.sombre, 0.11, 0.11, 0.1, P(px, ph, 35 + w), [0, 0, -c * 0.7], 8);
+      }
+    }
+  }
+  exocet(A, M);
+}
+
+/* ---------- Embarcations (RHIB) dans les niches ---------- */
+function embarcations(A, M) {
+  for (const c of [1, -1]) {
+    const x = c * 6.1;
+    A.solide(M.gris,
+      [P(x - 0.45, 7, 47.6), P(x + 0.45, 7, 47.6), P(x + 0.4, 7, 53), P(x, 7.3, 54.4), P(x - 0.4, 7, 53)],
+      [P(x - 0.95, 7.8, 47.6), P(x + 0.95, 7.8, 47.6), P(x + 0.85, 7.8, 53), P(x, 8, 54.8), P(x - 0.85, 7.8, 53)], M.clair);
+    for (const dx of [-1, 1]) {
+      A.cyl(M.noir, 0.29, 0.29, 5.6, P(x + dx * 0.95, 8.05, 50.4), [Math.PI / 2, 0, 0], 12);
+      A.cyl(M.noir, 0.3, 0.34, 2, P(x + dx * 0.5, 8.1, 54), [Math.PI / 2, -dx * 0.5, 0], 12);
+      A.sphere(M.noir, 0.34, P(x + dx * 0.95, 8.05, 47.6));
+    }
+    A.boite(M.clair, [0.8, 1, 0.9], P(x, 8.3, 50.2));
+    A.boite(M.verre, [0.85, 0.4, 0.08], P(x, 9, 50.6), [-0.5, 0, 0]);
+    A.boite(M.sombre, [0.6, 0.5, 1.2], P(x, 8.1, 48.7));
+    for (const dx of [-0.35, 0.35]) A.boite(M.noir, [0.4, 0.9, 0.55], P(x + dx, 7.9, 47.2));
+    for (const s of [48.5, 52.5]) {
+      A.boite(M.sombre, [2, 0.7, 0.25], P(x, 6.65, s));
+      A.boite(M.sombre, [0.22, 0.25, 2.8], P(c * 5.6, 11.55, s), [0, Math.PI / 2, 0]);
+      A.cyl(M.clair, 0.04, 0.04, 2.6, P(x, 10.3, s), undefined, 5);
+    }
+  }
+}
+
+/* ---------- Pont d'envol, plage avant, pavillon ---------- */
+function ponts(A, M) {
+  A.geo(M.blanc, new THREE.RingGeometry(4.2, 4.5, 48), P(0, 5.63, 11.5), [-Math.PI / 2, 0, 0]);
+  A.boite(M.blanc, [0.22, 0.02, 20], P(0, 5.63, 11.5));
+  A.boite(M.blanc, [10, 0.02, 0.22], P(0, 5.64, 11.5));
+  for (const c of [1, -1]) A.boite(M.blanc, [0.18, 0.02, 20], P(c * 6.2, 5.63, 11.5));
+
+  const poteau = (x, h, s) => A.boite(M.clair, [0.08, 1.2, 0.08], P(x, h + 0.6, s));
+  for (const c of [1, -1]) {
+    for (let s = 0.2; s <= 22; s += 2.15) poteau(c * (muraille(s, 5.6) - 0.1), 5.6, s);
+    for (const [s0, s1] of [[0.2, 11], [11, 22.6]]) {
+      const x0 = c * (muraille(s0, 5.6) - 0.1), x1 = c * (muraille(s1, 5.6) - 0.1);
+      const long = Math.hypot(x1 - x0, s1 - s0), angle = Math.atan2(x1 - x0, s1 - s0);
+      for (const h of [6.2, 6.8]) A.boite(M.clair, [0.05, 0.05, long], P((x0 + x1) / 2, h, (s0 + s1) / 2), [0, angle, 0]);
+    }
+  }
+  const large = muraille(0.2, 5.6) - 0.1;
+  for (let x = -large; x <= large; x += large / 3) poteau(x, 5.6, 0.2);
+  for (const h of [6.2, 6.8]) A.boite(M.clair, [large * 2, 0.05, 0.05], P(0, h, 0.2));
+
+  // Sylver A50 : 2 modules de 8 cellules, et réserve pour 2 autres devant
+  A.solide(M.gris, rect(10.2, 3, 97.1, 102.2), rect(10.45, 2.9, 97.2, 102.1), M.pont);
+  for (const c of [1, -1]) {
+    const xm = c * 1.4;
+    A.boite(M.clair, [2.65, 0.14, 2.35], P(xm, 10.52, 98.45));
+    A.boite(M.sombre, [2.5, 0.06, 0.3], P(xm, 10.62, 98.45));
+    for (let i = 0; i < 4; i++) {
+      for (const ds of [-0.66, 0.66]) {
+        const x = xm - 0.93 + i * 0.62;
+        A.boite(M.gris, [0.54, 0.1, 0.82], P(x, 10.62, 98.45 + ds));
+        A.boite(M.sombre, [0.3, 0.05, 0.08], P(x, 10.68, 98.45 + ds - Math.sign(ds) * 0.33));
+      }
+    }
+    A.boite(M.gris, [2.65, 0.08, 2.2], P(xm, 10.49, 100.85));
+  }
+  // brise-lames, cabestans, bittes
+  for (const c of [1, -1]) {
+    A.boite(M.gris, [0.15, 0.7, 5], P(c * 2.2, 10.6, 110.6), [0, -c * 0.5, 0]);
+    A.cyl(M.gris, 0.24, 0.3, 0.4, P(c * 1.2, 10.9, 114), undefined, 12);
+    for (const s of [108.5, 115.5]) {
+      for (const d of [-0.3, 0.3]) A.cyl(M.gris, 0.09, 0.09, 0.35, P(c * (muraille(s, 10.7) - 0.6), 10.9, s + d), undefined, 8);
+    }
+  }
+  A.cyl(M.clair, 0.04, 0.06, 2.6, P(0, 12, 117.6), undefined, 6);
+
+  // pavillon
+  A.cyl(M.clair, 0.07, 0.1, 5.2, P(0, 8.2, 1));
+  [M.bleu, M.pavBlanc, M.rouge].forEach((mat, i) => {
+    const s0 = 0.93 - i * 0.9, s1 = s0 - 0.9;
+    A.quad(mat, P(0, 8.9, s0), P(0, 8.9, s1), P(0, 10.7, s1), P(0, 10.7, s0), [1, 0, 0]);
+  });
+}
+
+/* ---------- Équipements orientables ---------- */
+// construit un sous-groupe nommé, placé en "position" (repère local du parent)
+function piece(nom, position, dessin) {
+  const a = new Assemblage();
+  dessin(a);
+  const g = a.construire(nom);
+  g.position.set(...position);
+  return g;
+}
+const TOUT_DROIT = [Math.PI / 2, 0, 0];   // axe d'un cylindre couché vers +Z
+
+// Leonardo (OTO Melara) 76/62 Super Rapid, coupole furtive
+function canon76(M) {
+  const c = (y, pts) => pts.map(([x, z]) => [x, y, z]);
+  const miroir = (pts) => [...pts, ...pts.map(([x, z]) => [-x, z]).reverse()];
+  const groupe = piece('canon76', P(0, 10.2, 105.2), (a) => {
+    a.cyl(M.gris, 2.15, 2.25, 0.35, [0, 0.17, 0], undefined, 32);
+    a.cyl(M.sombre, 2.02, 2.02, 0.08, [0, 0.39, 0], undefined, 32);
+    const n0 = miroir([[1.5, -2.05], [1.9, -0.9], [1.7, 0.95], [0.75, 2.1]]);
+    const n1 = miroir([[1.6, -2.15], [2.05, -0.9], [1.82, 0.9], [0.75, 2.12]]);
+    const n2 = miroir([[0.8, -1.65], [1.05, -0.85], [0.95, 0.1], [0.48, 0.65]]);
+    a.solide(M.clair, c(0.42, n0), c(1.25, n1));
+    a.solide(M.clair, c(1.25, n1), c(2.8, n2));
+    // fente de pointage et joues
+    a.quad(M.noir, [-0.34, 1.28, 2.15], [0.34, 1.28, 2.15], [0.34, 2.45, 1.02], [-0.34, 2.45, 1.02], [0, 0.6, 0.8]);
+    for (const x of [-0.46, 0.46]) {
+      a.solide(M.gris, c(1.25, [[x - 0.11, 1.5], [x + 0.11, 1.5], [x + 0.11, 2.22], [x - 0.11, 2.22]]),
+        c(2.45, [[x - 0.08, 0.5], [x + 0.08, 0.5], [x + 0.08, 1.12], [x - 0.08, 1.12]]));
+    }
+    // porte arrière, trappes de visite, viseur
+    a.boite(M.gris, [0.9, 0.75, 0.06], [0, 0.9, -2.14]);
+    a.boite(M.sombre, [0.1, 0.3, 0.08], [0.3, 0.9, -2.16]);
+    for (const x of [-1, 1]) a.boite(M.gris, [0.06, 0.55, 0.9], [x * 1.95, 0.95, -0.1], [0, x * 0.13, 0]);
+    a.boite(M.gris, [0.5, 0.12, 0.6], [-0.35, 2.85, -0.9]);
+    a.boite(M.sombre, [0.22, 0.2, 0.25], [0.5, 2.88, -0.5]);
+  });
+  const tube = piece('canon76Tube', [0, 1.75, 1], (a) => {
+    a.boite(M.gris, [0.56, 0.56, 0.9], [0, 0, 0.65]);
+    a.cyl(M.gris, 0.2, 0.24, 1.3, [0, 0, 1.7], TOUT_DROIT, 16);          // manchon
+    for (const z of [1.25, 2.35]) a.cyl(M.sombre, 0.23, 0.23, 0.12, [0, 0, z], TOUT_DROIT, 16);
+    a.cyl(M.sombre, 0.095, 0.135, 2.4, [0, 0, 3.55], TOUT_DROIT, 14);    // volée
+    a.cyl(M.sombre, 0.16, 0.16, 0.45, [0, 0, 4.95], TOUT_DROIT, 16);     // frein de bouche
+    for (const z of [4.82, 4.95, 5.08]) a.cyl(M.noir, 0.168, 0.168, 0.05, [0, 0, z], TOUT_DROIT, 16);
+    a.cyl(M.noir, 0.07, 0.07, 0.02, [0, 0, 5.185], TOUT_DROIT, 12);
+  });
+  tube.rotation.x = -0.14;
+  groupe.add(tube);
+  return [groupe, tube];
+}
+
+// Thales STIR 1.2 EO Mk2 : antenne et tourelle optronique sur une fourche
+function stir(M) {
+  const groupe = piece('stir', P(0, 21.2, 82.4), (a) => {
+    a.cyl(M.clair, 0.6, 0.68, 0.32, [0, 0.16, 0], undefined, 24);
+    a.boite(M.gris, [1.7, 0.22, 0.7], [0, 0.42, -0.1]);
+    for (const x of [-0.8, 0.8]) {
+      a.boite(M.gris, [0.16, 0.85, 0.5], [x, 0.9, -0.1]);
+      a.cyl(M.sombre, 0.17, 0.17, 0.22, [x, 1.15, -0.1], [0, 0, Math.PI / 2], 14);
+    }
+  });
+  const antenne = piece('stirAntenne', [0, 1.15, -0.1], (a) => {
+    a.cyl(M.clair, 0.68, 0.55, 0.5, [0, 0, 0.05], TOUT_DROIT, 28);
+    a.cyl(M.gris, 0.55, 0.35, 0.35, [0, 0, -0.37], TOUT_DROIT, 24);
+    a.cyl(M.sombre, 0.7, 0.7, 0.06, [0, 0, 0.31], TOUT_DROIT, 28);
+    a.cyl(M.radome, 0.3, 0.67, 0.38, [0, 0, 0.53], TOUT_DROIT, 28);      // radôme conique
+    a.cyl(M.radome, 0, 0.3, 0.22, [0, 0, 0.83], TOUT_DROIT, 28);
+    // caméras TV / infrarouge et télémètre laser
+    a.boite(M.gris, [0.45, 0.55, 0.85], [1.14, 0.02, 0.05]);
+    for (const [y, r] of [[0.14, 0.12], [-0.13, 0.09]]) {
+      a.cyl(M.sombre, r + 0.04, r + 0.04, 0.16, [1.14, y, 0.53], TOUT_DROIT, 14);
+      a.cyl(M.verre, r, r, 0.04, [1.14, y, 0.63], TOUT_DROIT, 14);
+    }
+    a.boite(M.gris, [0.35, 0.3, 0.55], [-1.08, -0.05, 0]);
+    a.cyl(M.verre, 0.09, 0.09, 0.05, [-1.08, -0.05, 0.3], TOUT_DROIT, 12);
+  });
+  antenne.rotation.x = -0.08;
+  groupe.add(antenne);
+  return [groupe, antenne];
+}
+
+// Nexter Narwhal 20B
+function narwhal(M, nom, position, lacet) {
+  const groupe = piece(nom, position, (a) => {
+    a.cyl(M.gris, 0.48, 0.6, 0.55, [0, 0.27, 0], undefined, 20);
+    a.cyl(M.sombre, 0.54, 0.54, 0.08, [0, 0.58, 0], undefined, 20);
+    a.cyl(M.clair, 0.42, 0.45, 0.22, [0, 0.72, 0], undefined, 16);
+    for (const x of [-0.36, 0.36]) a.boite(M.clair, [0.12, 0.72, 0.5], [x, 1.15, -0.05]);
+  });
+  const tube = piece(nom + 'Tube', [0, 1.35, 0], (a) => {
+    a.boite(M.sombre, [0.34, 0.34, 1.1], [0, 0, 0.1]);                   // berceau et culasse
+    a.cyl(M.sombre, 0.075, 0.075, 0.8, [0, 0, 1.05], TOUT_DROIT, 10);
+    a.cyl(M.noir, 0.045, 0.055, 1.3, [0, 0, 2.05], TOUT_DROIT, 10);
+    a.cyl(M.noir, 0.075, 0.075, 0.2, [0, 0, 2.75], TOUT_DROIT, 10);
+    a.boite(M.gris, [0.36, 0.55, 0.75], [-0.63, -0.1, -0.05]);           // caisse à munitions
+    a.boite(M.sombre, [0.2, 0.08, 0.3], [-0.35, 0.18, 0.1]);             // couloir d'alimentation
+    a.boite(M.clair, [0.38, 0.42, 0.55], [0.62, 0.08, 0]);               // bloc de visée
+    for (const [x, r] of [[0.54, 0.09], [0.72, 0.055]]) a.cyl(M.verre, r, r, 0.08, [x, 0.1, 0.3], TOUT_DROIT, 12);
+  });
+  tube.rotation.x = -0.08;
+  groupe.add(tube);
+  groupe.rotation.y = lacet;
+  return [groupe, tube];
+}
+
+// Safran PASEO XLR
+function paseo(M, nom, cote) {
+  const g = piece(nom, P(cote * 5, 26.46, 75.5), (a) => {
+    a.cyl(M.gris, 0.26, 0.32, 0.3, [0, 0.15, 0], undefined, 16);
+    a.cyl(M.clair, 0.34, 0.34, 0.22, [0, 0.41, 0], undefined, 18);
+    a.boite(M.clair, [0.62, 0.55, 0.5], [0, 0.8, 0]);
+    a.sphere(M.clair, 0.2, [0, 1.12, 0]);
+    a.cyl(M.verre, 0.17, 0.17, 0.05, [-0.12, 0.8, 0.27], TOUT_DROIT, 16);
+    for (const y of [0.9, 0.66]) a.cyl(M.verre, 0.075, 0.075, 0.05, [0.2, y, 0.27], TOUT_DROIT, 12);
+  });
+  g.rotation.y = cote * Math.PI / 2;
+  return g;
+}
+
+// désignateur à pointage rapide, sur chaque aileron
+function designateurs(A, M) {
+  for (const c of [1, -1]) {
+    A.cyl(M.gris, 0.09, 0.14, 1.1, P(c * 7.4, 14.45, 72), undefined, 8);
+    A.boite(M.clair, [0.55, 0.3, 0.35], P(c * 7.4, 15.15, 72), [0, c * Math.PI / 2, 0]);
+    for (const d of [-0.14, 0.14]) A.cyl(M.verre, 0.08, 0.08, 0.06, P(c * 7.59, 15.15, 72 + d), [0, 0, Math.PI / 2], 10);
+  }
+}
+
+function radarNavigation(M) {
+  return piece('radarNavigation', P(0, 35.45, 77.9), (a) => {
+    a.cyl(M.gris, 0.24, 0.3, 0.45, [0, 0.22, 0], undefined, 14);
+    a.boite(M.clair, [3.2, 0.3, 0.26], [0, 0.6, 0]);
+    a.boite(M.sombre, [3.1, 0.14, 0.04], [0, 0.6, 0.15]);
+  });
+}
+
+export function creerFDIRonarch({ echelle = 1, carene = true } = {}) {
+  const M = materiaux();
+  const A = new Assemblage();
+  coque(A, M, carene);
+  passerelle(A, M);
+  matIntegre(A, M);
+  arriere(A, M);
+  embarcations(A, M);
+  ponts(A, M);
+  designateurs(A, M);
+
+  const navire = new THREE.Group();
+  navire.name = 'FDI_Amiral_Ronarch';
+  navire.add(A.construire('structure'));
+
+  const [canon, canonTube] = canon76(M);
+  const [conduiteTir, stirAntenne] = stir(M);
+  const [narwhalBabord, narwhalBabordTube] = narwhal(M, 'narwhalBabord', P(4.9, 13, 90.8), 0.6);
+  const [narwhalTribord, narwhalTribordTube] = narwhal(M, 'narwhalTribord', P(-6.2, 13.6, 27), -2.2);
+  const paseoBabord = paseo(M, 'paseoBabord', 1);
+  const paseoTribord = paseo(M, 'paseoTribord', -1);
+  const radar = radarNavigation(M);
+  navire.add(canon, conduiteTir, narwhalBabord, narwhalTribord, paseoBabord, paseoTribord, radar);
+
+  navire.userData.pieces = {
+    canon, canonTube, stir: conduiteTir, stirAntenne,
+    narwhalBabord, narwhalBabordTube, narwhalTribord, narwhalTribordTube,
+    paseoBabord, paseoTribord, radarNavigation: radar,
+  };
+  navire.scale.setScalar(echelle);
+  return navire;
+}
